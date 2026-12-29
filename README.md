@@ -72,6 +72,15 @@ cd ai-audio-fingerprint-remover
 python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt
 ```
 
+## Desktop App
+
+A native app with before/after spectrograms and playback lives in [`gui/`](gui/README.md):
+
+```
+cd gui
+cargo run --release
+```
+
 ## Usage
 
 ### Basic Usage
