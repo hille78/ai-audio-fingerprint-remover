@@ -12,9 +12,9 @@ use crate::{
     theme::{self, Palette, medium, mono, palette, regular},
 };
 
-/// The bands the engine checks (`POTENTIAL_WATERMARK_FREQS`), in Hz.
-const BANDS: [(f32, f32); 5] = [
-    (50.0, 200.0),
+/// The bands the engine watches (`POTENTIAL_WATERMARK_FREQS` above
+/// `MIN_TONE_FREQ`), in Hz.
+const BANDS: [(f32, f32); 4] = [
     (8000.0, 8500.0),
     (12000.0, 12500.0),
     (15000.0, 17000.0),
@@ -117,8 +117,11 @@ impl App {
                 let line = Stroke::new(1.0, p.dim);
                 ui.visuals_mut().widgets.inactive.bg_stroke = line;
                 ui.visuals_mut().widgets.hovered.bg_stroke = line;
-                ui.checkbox(&mut self.settings.show_bands, "Checked bands")
-                    .on_hover_text("Outline the frequency ranges the engine checks for watermarks");
+                ui.checkbox(&mut self.settings.show_bands, "Watched bands")
+                    .on_hover_text(
+                        "Outline the ranges the engine watches for raised levels. It looks for \
+                     steady tones everywhere above 4 kHz.",
+                    );
             });
         });
 

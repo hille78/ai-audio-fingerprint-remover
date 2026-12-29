@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -52,10 +53,10 @@ impl Level {
 
     fn about(self) -> &'static str {
         match self {
-            Self::Gentle => "Lightest changes. Best for sound quality, may leave traces behind.",
+            Self::Gentle => "Removes only the most obvious tones. Closest to the original.",
             Self::Moderate => "A balance of removal and sound quality.",
-            Self::Aggressive => "Wider filters and more variation in timing.",
-            Self::Extreme => "The strongest filters. You may hear the difference.",
+            Self::Aggressive => "Removes fainter tones, with more variation in timing.",
+            Self::Extreme => "Removes the faintest tones. You may hear the pitch drift.",
         }
     }
 }
@@ -161,7 +162,8 @@ enum Message {
         item: u64,
         path: PathBuf,
         cleaned: bool,
-        result: Result<Track, String>,
+        /// `None` if another file was selected in the meantime.
+        result: Option<Result<Track, String>>,
     },
 }
 
@@ -183,6 +185,8 @@ pub struct App {
     items: Vec<Item>,
     next_id: u64,
     selected: Option<u64>,
+    /// The selected file, for decoding threads to check. `u64::MAX` is none.
+    wanted: Arc<AtomicU64>,
     preview: Option<Preview>,
     player: Player,
     engine: EngineState,
@@ -214,6 +218,7 @@ impl App {
             items: vec![],
             next_id: 0,
             selected: None,
+            wanted: Arc::new(AtomicU64::new(u64::MAX)),
             preview: None,
             player: Player::default(),
             engine: EngineState::Locating,
@@ -294,6 +299,7 @@ impl App {
             return;
         }
         self.selected = Some(id);
+        self.wanted.store(id, Relaxed);
         self.player.clear();
         let Some(item) = self.item(id) else { return };
         let (path, output) = (item.path.clone(), output_of(item));
@@ -316,10 +322,11 @@ impl App {
             preview.cleaned = Load::Pending;
             preview.difference = None;
         }
+        let wanted = self.wanted.clone();
         self.spawn(ctx, move || Message::Decoded {
             item,
             cleaned,
-            result: Track::load(&path),
+            result: Track::load(&path, || wanted.load(Relaxed) == item),
             path,
         });
     }
@@ -331,6 +338,7 @@ impl App {
         self.items.remove(at);
         if self.selected == Some(id) {
             self.selected = None;
+            self.wanted.store(u64::MAX, Relaxed);
             self.preview = None;
             self.player.clear();
             let next = self.items.get(at).or(self.items.last()).map(|i| i.id);
@@ -510,6 +518,7 @@ impl App {
                 cleaned,
                 result,
             } => {
+                let Some(result) = result else { return };
                 // A cleaned file can be superseded while it is being decoded.
                 let current = !cleaned
                     || self

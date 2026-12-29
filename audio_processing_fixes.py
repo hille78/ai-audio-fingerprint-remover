@@ -6,6 +6,7 @@ Addresses silent outputs, noise artifacts, and audio corruption issues
 
 import numpy as np
 import scipy.signal as signal
+from scipy.ndimage import median_filter
 import librosa
 import logging
 from typing import Tuple, Optional, List, Dict, Any
@@ -344,50 +345,158 @@ class AudioProcessingFixes:
 
 
 class WatermarkRemovalFixes:
-    """Fixes specifically for watermark removal issues."""
-    
+    """Finds and removes narrow tones and raised bands, and nothing else.
+
+    A bin only counts as suspicious when it stands above the spectrum on *both*
+    sides of it. Loud music, drum hits and the cutoff edge of lossy formats do
+    not, so they pass through untouched.
+    """
+
+    # Steady tones below this are far more likely to be music.
+    MIN_TONE_FREQ = 4000.0
+    # Up to here a tone must be nearly constant to count, because held notes
+    # still have strong harmonics.
+    MUSIC_LIMIT = 10000.0
+    _GAP = 3    # Bins skipped on each side of a tone (its main lobe).
+    _SIDE = 9   # Bins per side used to estimate the surrounding level.
+
+    @classmethod
+    def _surroundings(cls, magnitude: np.ndarray) -> np.ndarray:
+        """Per-frame level around each bin: the louder of its two sides."""
+        median = median_filter(magnitude, size=(cls._SIDE, 1), mode='nearest')
+        shift = cls._GAP + cls._SIDE // 2
+        padded = np.pad(median, ((shift, shift), (0, 0)), mode='edge')
+        return np.maximum(padded[:-2 * shift], padded[2 * shift:])
+
+    @staticmethod
+    def find_persistent_tones(audio: np.ndarray, sr: int,
+                              min_prominence_db: float = 12.0,
+                              n_fft: int = 4096,
+                              max_tones: int = 32) -> List[Dict[str, Any]]:
+        """
+        Find tones that hold one frequency through much of the audio.
+
+        Returns:
+            List of dicts with 'freq_range', 'prominence_db' and 'persistence',
+            most prominent first.
+        """
+        cls = WatermarkRemovalFixes
+        while n_fft > len(audio) // 4 and n_fft > 512:
+            n_fft //= 2
+        if len(audio) < n_fft:
+            return []
+
+        # About 1500 frames are plenty to judge persistence in a long file.
+        hop_length = max(n_fft // 4, len(audio) // 1500)
+        freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+        bin_width = freqs[1]
+        first = int(cls.MIN_TONE_FREQ / bin_width)
+        margin = cls._GAP + cls._SIDE
+        if first + margin >= len(freqs):
+            return []
+        # center=False keeps padding from smearing tones at the ends.
+        stft = librosa.stft(audio, n_fft=n_fft, hop_length=hop_length, center=False)
+        magnitude = np.abs(stft)
+        peak = magnitude.max()
+        if peak <= 0:
+            return []
+        # Frames that are silent say nothing about persistence.
+        sounding = magnitude.max(axis=0) > peak * 1e-4
+        magnitude = magnitude[max(first - margin, 0):, sounding]
+        freqs = freqs[max(first - margin, 0):]
+
+        floor = np.maximum(cls._surroundings(magnitude), peak * 1e-6)
+        ratio = magnitude / floor
+        persistence = (ratio > 10 ** (min_prominence_db / 20)).mean(axis=1)
+        needed = np.where(freqs < cls.MUSIC_LIMIT, 0.9, 0.4)
+        hits = (persistence >= needed) & (freqs >= cls.MIN_TONE_FREQ)
+
+        tones = []
+        edges = np.flatnonzero(np.diff(np.concatenate(([0], hits.astype(int), [0]))))
+        for low, high in zip(edges[::2], edges[1::2]):
+            loud = ratio[low:high].max(axis=0)
+            loud = loud[loud > 10 ** (min_prominence_db / 20)]
+            tones.append({
+                'freq_range': [
+                    float(max(freqs[low] - bin_width, 0.0)),
+                    float(min(freqs[high - 1] + bin_width, sr / 2)),
+                ],
+                'prominence_db': float(20 * np.log10(np.median(loud))),
+                'persistence': float(persistence[low:high].max()),
+            })
+        tones.sort(key=lambda tone: tone['prominence_db'], reverse=True)
+        return tones[:max_tones]
+
+    @staticmethod
+    def band_excess_db(audio: np.ndarray, sr: int, freq_range: List[float]) -> float:
+        """How far a band's typical level stands above both of its neighbours."""
+        low, high = freq_range
+        width = max(high - low, 500.0)
+        if len(audio) < 512 or high + width / 2 > sr / 2:
+            return 0.0
+        freqs, power = signal.welch(audio, sr, nperseg=min(4096, len(audio)))
+
+        def level(a, b):
+            bins = power[(freqs >= a) & (freqs < b)]
+            return 10 * np.log10(np.median(bins) + 1e-20) if len(bins) else np.inf
+
+        return float(level(low, high) - max(level(low - width, low), level(high, high + width)))
+
     @staticmethod
     def conservative_frequency_removal(audio: np.ndarray, sr: int,
                                      freq_ranges: List[Tuple[float, float]],
                                      max_attenuation_db: float = 20) -> np.ndarray:
         """
-        Remove frequency bands conservatively to avoid artifacts.
-        
+        Pull the given bands down to the level of the spectrum around them.
+
+        Bands that do not stand out are left alone, so a wrong guess about a
+        band does no harm.
+
         Args:
             audio: Input audio
             sr: Sample rate
             freq_ranges: List of (low_freq, high_freq) to attenuate
             max_attenuation_db: Maximum attenuation in dB
-            
+
         Returns:
             Processed audio
         """
-        result = audio.copy()
-        
-        for low_freq, high_freq in freq_ranges:
-            # Skip invalid ranges
-            if low_freq >= high_freq or high_freq > sr / 2:
-                continue
-            
-            # Design conservative filter
-            filter_result = AudioProcessingFixes.safe_filter_design(
-                sr, [low_freq, high_freq], len(audio), base_filter_order=2
-            )
-            
-            if filter_result[0] is not None:
-                b, a = filter_result
-                
-                # Apply with conservative blending
-                blend_factor = min(0.5, max_attenuation_db / 40)  # Max 50% blend
-                filtered_result = AudioProcessingFixes.safe_filter_apply(
-                    result, b, a, blend_factor
-                )
-                
-                if filtered_result is not None:
-                    result = filtered_result
-        
-        return result
-    
+        cls = WatermarkRemovalFixes
+        ranges = [(low, high) for low, high in freq_ranges if low < high and low < sr / 2]
+        n_fft = 4096
+        while n_fft > len(audio) // 4 and n_fft > 512:
+            n_fft //= 2
+        if not ranges or len(audio) < n_fft:
+            return audio.copy()
+
+        least_gain = 10 ** (-max_attenuation_db / 20)
+
+        def process_stft(stft, sample_rate):
+            magnitude = np.abs(stft)
+            bin_width = sample_rate / n_fft
+            gains = np.ones(magnitude.shape, dtype=magnitude.dtype)
+            for low, high in ranges:
+                first = max(int(np.floor(low / bin_width)), 1)
+                last = min(int(np.ceil(high / bin_width)) + 1, magnitude.shape[0])
+                below = magnitude[max(first - cls._SIDE, 0):first]
+                above = magnitude[last:last + cls._SIDE]
+                sides = [np.median(side, axis=0) for side in (below, above) if len(side)]
+                target = np.max(sides, axis=0)
+                band = magnitude[first:last]
+                if last - first <= 2 * cls._GAP + 6:
+                    # A tone: flatten each bin.
+                    level = band
+                else:
+                    # A wide band: move it as a whole to keep its texture, and
+                    # only when it clearly stands out.
+                    level = np.median(band, axis=0, keepdims=True)
+                    level = np.where(level > target * 1.4, level, 0)
+                gain = np.clip(target / np.maximum(level, 1e-12), least_gain, 1.0)
+                gains[first:last] = np.minimum(gains[first:last], gain)
+            return stft * gains
+
+        return AudioProcessingFixes.safe_stft_processing(audio, sr, process_stft, n_fft=n_fft)
+
     @staticmethod
     def psychoacoustic_watermark_removal(audio: np.ndarray, sr: int,
                                        watermark_freqs: List[float]) -> np.ndarray:
@@ -418,7 +527,7 @@ class WatermarkRemovalFixes:
             masking_threshold = local_avg * 0.1  # -20dB
             
             # Attenuate watermark frequencies only where they exceed masking
-            freqs = librosa.fft_frequencies(sr=sr, n_fft=stft.shape[0] * 2 - 1)
+            freqs = librosa.fft_frequencies(sr=sr, n_fft=(stft.shape[0] - 1) * 2)
             
             for wm_freq in watermark_freqs:
                 if 0 < wm_freq < sr / 2:
@@ -439,87 +548,24 @@ class WatermarkRemovalFixes:
         audio: np.ndarray,
         sr: int,
         max_peaks: int = 12,
-        attenuation_db: float = 14.0,
+        attenuation_db: float = 30.0,
+        min_prominence_db: float = 12.0,
     ) -> np.ndarray:
-        """Attenuate narrow repeating peaks often used by audio watermarks.
-
-        The method looks for frequency bins that remain consistently above the
-        broadband median energy, which is characteristic of tonal or whistle
-        marks used in synthetic audio watermarking. Those bins are gently
-        attenuated and dithered to avoid introducing new artifacts.
+        """Find persistent tones and pull them down to the level around them.
 
         Args:
             audio: Input audio signal.
             sr: Sample rate.
-            max_peaks: Maximum number of suspicious peaks to attenuate.
-            attenuation_db: Amount of attenuation applied to each peak.
-
-        Returns:
-            Audio with reduced prominence of repeating spectral peaks.
+            max_peaks: Maximum number of tones to attenuate.
+            attenuation_db: Most attenuation applied to a tone.
+            min_prominence_db: How far a tone must stand out to be touched.
         """
-
-        def process_stft(stft, sample_rate):
-            magnitude = np.abs(stft)
-            phase = np.angle(stft)
-
-            # Average energy per bin highlights stationary tones.
-            mean_by_bin = magnitude.mean(axis=1)
-            median_level = np.median(mean_by_bin)
-
-            # Avoid suppressing when the spectrum is effectively silent to reduce
-            # the risk of injecting noise into very quiet passages.
-            if median_level <= 0 or np.allclose(mean_by_bin, 0):
-                return stft
-
-            # Require bins to be both above the broadband floor and stable over
-            # time to avoid attacking transient content such as drums or speech
-            # plosives that briefly spike individual bins.
-            persistence_threshold = median_level * 1.2
-            above_floor = magnitude > persistence_threshold
-            persistence = above_floor.mean(axis=1)
-
-            prominence = mean_by_bin - median_level
-            # Require at least ~6 dB of headroom over the broadband median
-            min_prominence = median_level * (10 ** (6.0 / 20.0) - 1.0)
-            candidate_indices = np.argsort(prominence)[::-1]
-            peak_indices = [
-                idx
-                for idx in candidate_indices[:max_peaks]
-                if prominence[idx] > min_prominence and persistence[idx] > 0.6
-            ]
-            if median_level <= 0:
-                return stft
-
-            prominence = mean_by_bin - median_level
-            candidate_indices = np.argsort(prominence)[::-1]
-            peak_indices = [idx for idx in candidate_indices[:max_peaks] if prominence[idx] > 0]
-
-            if not peak_indices:
-                return stft
-
-            attenuation = 10 ** (-attenuation_db / 20)
-
-            for idx in peak_indices:
-                # Apply attenuation across a narrow band around each peak bin
-                lower = max(idx - 1, 0)
-                upper = min(idx + 2, magnitude.shape[0])
-
-                magnitude[lower:upper, :] *= attenuation
-
-                # Add low-level noise scaled to the local floor to avoid perfectly
-                # tonal residues without raising the noise floor unnecessarily.
-                local_floor = np.median(magnitude[lower:upper, :])
-                dither_scale = max(local_floor * 1e-3, attenuation / 200)
-                dither = np.random.randn(upper - lower, magnitude.shape[1]) * dither_scale
-                # Add low-level noise to avoid perfectly tonal residues
-                dither = np.random.randn(upper - lower, magnitude.shape[1]) * (attenuation / 100)
-                magnitude[lower:upper, :] += dither
-
-            return magnitude * np.exp(1j * phase)
-
-        processed = AudioProcessingFixes.safe_stft_processing(audio, sr, process_stft)
-
-        return AudioProcessingFixes.safe_nan_cleanup(processed, fallback=audio)
+        tones = WatermarkRemovalFixes.find_persistent_tones(
+            audio, sr, min_prominence_db, max_tones=max_peaks
+        )
+        return WatermarkRemovalFixes.conservative_frequency_removal(
+            audio, sr, [tone['freq_range'] for tone in tones], attenuation_db
+        )
 
     @staticmethod
     def detect_suspicious_tones(
@@ -527,186 +573,115 @@ class WatermarkRemovalFixes:
         sr: int,
         n_fft: int = 2048,
         max_candidates: int = 8,
-        min_prominence_db: float = 6.0,
-        min_persistence: float = 0.6,
+        min_prominence_db: float = 12.0,
     ) -> List[Tuple[float, float]]:
-        """Identify persistent tonal peaks that resemble watermark carriers.
-
-        The detector looks for frequency bins that stay above the broadband
-        median for most frames and exceed it by a configurable prominence. The
-        output ranges can be fed into notch filtering or STFT-based suppression.
-
-        Args:
-            audio: Input mono audio.
-            sr: Sample rate.
-            n_fft: FFT size for analysis.
-            max_candidates: Maximum number of tone ranges to return.
-            min_prominence_db: Minimum dB above the spectral median to consider.
-            min_persistence: Minimum fraction of frames a bin must stay above
-                the threshold to be considered persistent.
-
-        Returns:
-            List of (low_freq, high_freq) tuples for suspicious tones.
-        """
-
-        if len(audio) < n_fft:
-            return []
-
-        hop_length = n_fft // 4
-        stft = librosa.stft(audio, n_fft=n_fft, hop_length=hop_length)
-        magnitude = np.abs(stft)
-
-        if magnitude.size == 0:
-            return []
-
-        mean_by_bin = magnitude.mean(axis=1)
-        median_level = np.median(mean_by_bin)
-
-        if median_level <= 0:
-            return []
-
-        prominence = mean_by_bin - median_level
-        persistence_threshold = median_level * 10 ** (min_prominence_db / 20)
-        persistence = (magnitude > persistence_threshold).mean(axis=1)
-
-        candidate_indices = [
-            idx
-            for idx, prom in enumerate(prominence)
-            if prom > 0 and persistence[idx] >= min_persistence
-        ]
-
-        # Sort candidates by prominence descending
-        candidate_indices = sorted(candidate_indices, key=lambda idx: prominence[idx], reverse=True)
-        candidate_indices = candidate_indices[:max_candidates]
-
-        if not candidate_indices:
-            return []
-
-        freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
-        bin_width = freqs[1] - freqs[0]
-
-        ranges = []
-        for idx in candidate_indices:
-            center = freqs[idx]
-            # Skip DC and near-Nyquist bins where filtering is unstable
-            if center <= 20 or center >= sr / 2 - bin_width:
-                continue
-
-            lower = max(center - bin_width, 0.0)
-            upper = min(center + bin_width, sr / 2)
-            ranges.append((lower, upper))
-
-        return ranges
+        """Return (low_freq, high_freq) for each persistent tone."""
+        tones = WatermarkRemovalFixes.find_persistent_tones(
+            audio, sr, min_prominence_db, n_fft, max_candidates
+        )
+        return [tuple(tone['freq_range']) for tone in tones]
 
 
 class AudioQualityEnhancer:
     """Post-processing to enhance audio quality after watermark removal."""
     
     @staticmethod
-    def add_natural_variations(audio: np.ndarray, sr: int,
-                             variation_amount: float = 0.001) -> np.ndarray:
+    def smooth_time_warp(audio: np.ndarray, sr: int, amount: float,
+                         rng: np.random.Generator) -> np.ndarray:
         """
-        Add subtle natural variations to combat AI detection.
-        
+        Let the tempo drift slightly, like a tape machine.
+
+        The start, the end and the length stay where they are. Give both
+        channels of a stereo file a generator with the same seed, or the stereo
+        image will wander.
+
+        Args:
+            audio: Mono audio
+            sr: Sample rate
+            amount: Largest change in speed, as a fraction
+            rng: Source of the drift
+        """
+        n = len(audio)
+        if amount <= 0 or n < sr:
+            return audio
+        # A new random speed twice a second, joined by straight lines.
+        knots = np.linspace(0, n - 1, max(4, int(n / sr * 2)))
+        speed = np.clip(rng.normal(scale=amount / 3, size=len(knots)), -amount, amount)
+        step = knots[1] - knots[0]
+        drift = np.concatenate(([0.0], np.cumsum((speed[1:] + speed[:-1]) / 2 * step)))
+        drift -= np.linspace(0, drift[-1], len(drift))
+
+        # Read between samples with a windowed sinc, which keeps the treble.
+        half, phases = 16, 4096
+        taps = np.arange(-half + 1, half + 1)
+        offsets = taps[None, :] - np.arange(phases + 1)[:, None] / phases
+        kernel = np.sinc(offsets) * np.cos(np.pi * offsets / (2 * half + 2)) ** 2
+        kernel = (kernel / kernel.sum(axis=1, keepdims=True)).astype(np.float32)
+        padded = np.pad(audio, half)
+        windows = np.lib.stride_tricks.sliding_window_view(padded, 2 * half)
+
+        result = np.empty(n, dtype=audio.dtype)
+        for start in range(0, n, 1 << 17):
+            at = np.arange(start, min(start + (1 << 17), n), dtype=np.float64)
+            at = np.clip(at + np.interp(at, knots, drift), 0, n - 1)
+            whole = at.astype(np.int64)
+            phase = np.rint((at - whole) * phases).astype(np.int64)
+            # Tap 0 (offset -half + 1) of sample `whole` is padded[whole + 1].
+            block = np.einsum('ij,ij->i', windows[whole + 1], kernel[phase])
+            result[start:start + len(at)] = block
+        return result
+
+    @staticmethod
+    def add_natural_variations(audio: np.ndarray, sr: int,
+                             variation_amount: float = 0.001,
+                             rng: Optional[np.random.Generator] = None) -> np.ndarray:
+        """
+        Add subtle natural variations in timing, level and noise floor.
+
         Args:
             audio: Input audio
             sr: Sample rate
             variation_amount: Amount of variation (0-1)
-            
+            rng: Random source; pass equally seeded ones for stereo channels
+
         Returns:
             Enhanced audio
         """
-        result = audio.copy()
-        
-        # 1. Micro-timing variations (very subtle)
-        if len(audio) > sr:
-            segment_size = sr // 10  # 100ms segments
-            for i in range(0, len(audio) - segment_size, segment_size // 2):
-                segment = audio[i:i+segment_size]
-                
-                # Very small random stretch
-                stretch_factor = 1.0 + (np.random.rand() - 0.5) * variation_amount
-                stretched = AudioProcessingFixes.safe_time_stretch(segment, stretch_factor)
-                
-                # Blend with original
-                if len(stretched) == len(segment):
-                    result[i:i+segment_size] = stretched
-        
-        # 2. Dynamic micro-variations
-        # Create slowly varying envelope
-        envelope_samples = max(100, len(audio) // 1000)
-        random_envelope = np.random.randn(envelope_samples) * variation_amount
-        smooth_envelope = signal.savgol_filter(random_envelope, 
-                                              min(51, envelope_samples // 2 * 2 + 1), 3)
-        
-        # Interpolate to full length
-        envelope = np.interp(np.arange(len(audio)), 
-                           np.linspace(0, len(audio), len(smooth_envelope)),
-                           smooth_envelope)
-        
-        # Apply subtle volume variations
-        result *= (1.0 + envelope)
-        
-        # 3. Add imperceptible noise in quiet sections
-        # Detect quiet sections
-        frame_length = 2048
-        hop_length = 512
-        rms = librosa.feature.rms(y=audio, frame_length=frame_length, 
-                                  hop_length=hop_length)[0]
-        
-        # Find quiet frames (bottom 10%)
-        quiet_threshold = np.percentile(rms, 10)
-        quiet_frames = rms < quiet_threshold
-        
-        # Add very subtle noise to quiet sections
-        noise_level = variation_amount * 0.1  # Even more subtle
-        for i, is_quiet in enumerate(quiet_frames):
-            if is_quiet:
-                start = i * hop_length
-                end = min(start + frame_length, len(result))
-                if start < len(result):
-                    noise = np.random.randn(end - start) * noise_level
-                    result[start:end] += noise
-        
-        # Ensure no clipping
-        max_val = np.max(np.abs(result))
-        if max_val > 0.99:
-            result = result * 0.99 / max_val
-        
-        return result
-    
+        rng = rng or np.random.default_rng()
+        result = AudioQualityEnhancer.smooth_time_warp(audio, sr, variation_amount, rng)
+
+        # A slowly varying level.
+        points = max(8, int(len(audio) / sr * 2))
+        level = rng.normal(scale=variation_amount, size=points)
+        positions = np.linspace(0, len(audio), points)
+        result = result * (1.0 + np.interp(np.arange(len(audio)), positions, level))
+
+        # Noise under the quiet parts, 40 dB below what is already there, so
+        # that silence stays silent.
+        frame_length, hop_length = 2048, 512
+        if len(audio) >= frame_length:
+            rms = librosa.feature.rms(y=result, frame_length=frame_length,
+                                      hop_length=hop_length)[0]
+            quiet = rms <= np.percentile(rms, 10)
+            noise_level = np.where(quiet, np.minimum(rms * 0.01, variation_amount * 0.1), 0)
+            noise_level = np.interp(np.arange(len(result)),
+                                    np.arange(len(rms)) * hop_length, noise_level)
+            result = result + rng.normal(size=len(result)) * noise_level
+
+        return result.astype(audio.dtype)
+
     @staticmethod
     def harmonic_enhancement(audio: np.ndarray, sr: int,
                            enhancement_amount: float = 0.05) -> np.ndarray:
         """
-        Enhance harmonics to make audio sound more natural.
-        
+        Blend in a little soft saturation.
+
         Args:
             audio: Input audio
             sr: Sample rate
-            enhancement_amount: Enhancement level (0-1)
-            
-        Returns:
-            Enhanced audio
+            enhancement_amount: Share of the saturated signal (0-1)
         """
-        # Use soft saturation for harmonic generation
-        # This creates natural-sounding harmonics
-        
-        # Soft clipping function (tanh-based)
-        def soft_saturate(x, amount):
-            return np.tanh(x * (1 + amount)) / (1 + amount)
-        
-        # Apply very subtle saturation
-        result = soft_saturate(audio, enhancement_amount)
-        
-        # Ensure same RMS as input
-        input_rms = np.sqrt(np.mean(audio**2))
-        output_rms = np.sqrt(np.mean(result**2))
-        
-        if output_rms > 0:
-            result = result * (input_rms / output_rms)
-        
-        return result
+        return audio + enhancement_amount * (np.tanh(audio) - audio)
 
 
 # Example usage and testing

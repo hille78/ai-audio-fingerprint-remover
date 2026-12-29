@@ -96,7 +96,9 @@ class OptimizedSunoWatermarkDetector:
                 if std_energy / (mean_energy + 1e-10) < 0.3 and mean_energy > 1e-6:
                     # Quick autocorrelation check for periodicity
                     if len(band_energy) > 20:
-                        autocorr = np.correlate(band_energy, band_energy, mode='full')
+                        # Without removing the mean, any steady band looks periodic
+                        varying = band_energy - mean_energy
+                        autocorr = np.correlate(varying, varying, mode='full')
                         autocorr = autocorr[len(autocorr)//2:]
                         peaks, _ = signal.find_peaks(autocorr, height=0.5 * np.max(autocorr))
                         

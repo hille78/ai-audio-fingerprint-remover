@@ -114,6 +114,44 @@ fn adds_previews_and_removes_files() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl eframe::egui::DroppedFile for Dropped {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+#[test]
+fn takes_dropped_files_and_quick_selection() {
+    let dir = scratch("drop");
+    let mut app = launch(vec![], Theme::Dark, [1280.0, 800.0]);
+    for i in 0..6 {
+        let path = dir.join(format!("song {i}.wav"));
+        write_wav(&path);
+        app.input_mut()
+            .dropped_files
+            .push(std::sync::Arc::new(Dropped(path)));
+    }
+    wait(&mut app, 20, "the files", |h| {
+        h.query_by_label("song 5.wav").is_some()
+    });
+    for _ in 0..5 {
+        app.key_press(eframe::egui::Key::ArrowDown);
+        app.step();
+    }
+    wait(&mut app, 20, "the last preview", |h| {
+        h.query_by_label("Spectrogram").is_some()
+    });
+    // Once in the list and once as the title.
+    assert_eq!(app.query_all_by_label("song 5.wav").count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn shows_the_empty_state() {
     for (theme, name) in [(Theme::Dark, "empty-dark"), (Theme::Light, "empty-light")] {
@@ -172,7 +210,7 @@ fn cleans_with_the_real_engine() {
 
     app.get_by_label("Compare").click();
     app.run_steps(5);
-    app.get_by_label("Checked bands").click();
+    app.get_by_label("Watched bands").click();
     app.run_steps(5);
     app.get_by_label("Use light theme").click();
     app.run_steps(5);

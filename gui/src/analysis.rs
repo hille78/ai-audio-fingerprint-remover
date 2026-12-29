@@ -27,7 +27,16 @@ pub struct Track {
 }
 
 impl Track {
-    pub fn load(path: &Path) -> Result<Self, String> {
+    /// Decodes a file. Gives up with `None` once `wanted` says no, so that
+    /// skipping through a list does not pile up whole songs in memory.
+    pub fn load(path: &Path, wanted: impl Fn() -> bool) -> Option<Result<Self, String>> {
+        match Self::decode(path, wanted) {
+            Ok(track) => track.map(Ok),
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    fn decode(path: &Path, wanted: impl Fn() -> bool) -> Result<Option<Self>, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let decoder = Decoder::try_from(file).map_err(|e| e.to_string())?;
         let channels = usize::from(decoder.channels().get());
@@ -38,13 +47,16 @@ impl Track {
             if samples.len() >= limit {
                 return Err("Previews stop at 30 minutes. The file can still be cleaned.".into());
             }
+            if samples.len() % (1 << 16) == 0 && !wanted() {
+                return Ok(None);
+            }
             samples.push((s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16);
         }
         samples.truncate(samples.len() / channels * channels);
         if samples.is_empty() {
             return Err("There is no audio in this file.".into());
         }
-        Ok(Self::from_samples(samples, channels, rate))
+        Ok(Some(Self::from_samples(samples, channels, rate)))
     }
 
     fn from_samples(samples: Vec<i16>, channels: usize, rate: u32) -> Self {

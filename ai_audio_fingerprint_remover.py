@@ -62,6 +62,8 @@ try:
     from scipy import signal, stats
     from scipy.io import wavfile
     from scipy.signal import hilbert
+    from scipy.ndimage import minimum_filter1d, uniform_filter1d
+    from scipy.spatial.distance import cdist
     # Try to import windows from scipy.signal for newer versions
     try:
         from scipy.signal import windows
@@ -106,108 +108,11 @@ logger = logging.getLogger(__name__)
 
 
 class AudioProcessor:
-    """High-performance audio processor with chunked processing capabilities."""
+    """Adaptive filter design and perceptual processing."""
     
     def __init__(self, config: 'ProcessingConfig'):
         self.config = config
-        self.chunk_size = 30  # Process in 30-second chunks for large files
-        self.overlap_size = 2  # 2-second overlap between chunks
-        
-    def process_large_audio_chunked(self, audio: np.ndarray, sr: int, 
-                                   process_func, *args, **kwargs) -> np.ndarray:
-        """Process large audio files in chunks to manage memory usage."""
-        if len(audio) < sr * 60:  # Less than 1 minute, process normally
-            return process_func(audio, sr, *args, **kwargs)
-        
-        chunk_samples = int(self.chunk_size * sr)
-        overlap_samples = int(self.overlap_size * sr)
-        hop_size = chunk_samples - overlap_samples
-        
-        processed_chunks = []
-        total_chunks = (len(audio) - overlap_samples) // hop_size + 1
-        
-        logger.info(f"Processing large audio in {total_chunks} chunks of {self.chunk_size}s each")
-        
-        for i in range(total_chunks):
-            start_idx = i * hop_size
-            end_idx = min(start_idx + chunk_samples, len(audio))
-            
-            chunk = audio[start_idx:end_idx]
-            
-            if len(chunk) < sr:  # Skip very small chunks
-                continue
-                
-            try:
-                # Process the chunk
-                processed_chunk = process_func(chunk, sr, *args, **kwargs)
-                
-                # Apply fade in/out to avoid clicks at chunk boundaries
-                if i > 0:  # Not the first chunk
-                    fade_samples = min(overlap_samples // 2, len(processed_chunk))
-                    fade_in = np.linspace(0, 1, fade_samples)
-                    processed_chunk[:fade_samples] *= fade_in
-                
-                if i < total_chunks - 1:  # Not the last chunk
-                    fade_samples = min(overlap_samples // 2, len(processed_chunk))
-                    fade_out = np.linspace(1, 0, fade_samples)
-                    processed_chunk[-fade_samples:] *= fade_out
-                
-                processed_chunks.append(processed_chunk)
-                
-            except Exception as e:
-                logger.warning(f"Error processing chunk {i+1}/{total_chunks}: {e}")
-                # Use original chunk if processing fails
-                processed_chunks.append(chunk)
-        
-        if not processed_chunks:
-            logger.warning("No chunks were successfully processed")
-            return audio
-        
-        # Reconstruct the full audio with proper overlap handling
-        return self._reconstruct_from_chunks(processed_chunks, hop_size, overlap_samples)
-    
-    def _reconstruct_from_chunks(self, chunks: List[np.ndarray], 
-                                hop_size: int, overlap_samples: int) -> np.ndarray:
-        """Reconstruct audio from overlapping chunks using cross-fade."""
-        if not chunks:
-            return np.array([])
-        
-        # Calculate total length more carefully
-        total_length = (len(chunks) - 1) * hop_size + len(chunks[-1])
-        result = np.zeros(total_length)
-        weights = np.zeros(total_length)  # Track overlap weights for normalization
-        
-        for i, chunk in enumerate(chunks):
-            start_idx = i * hop_size
-            end_idx = min(start_idx + len(chunk), total_length)
-            chunk_len = end_idx - start_idx
-            
-            if chunk_len <= 0:
-                continue
-            
-            # Create window for this chunk
-            window = np.ones(chunk_len)
-            
-            if i > 0 and overlap_samples > 0:
-                # Apply fade-in for overlapping start
-                fade_len = min(overlap_samples // 2, chunk_len)
-                window[:fade_len] = np.linspace(0, 1, fade_len)
-            
-            if i < len(chunks) - 1 and overlap_samples > 0:
-                # Apply fade-out for overlapping end
-                fade_len = min(overlap_samples // 2, chunk_len)
-                window[-fade_len:] = np.linspace(1, 0, fade_len)
-            
-            # Add chunk with window
-            result[start_idx:end_idx] += chunk[:chunk_len] * window
-            weights[start_idx:end_idx] += window
-        
-        # Normalize by weights to handle overlaps properly
-        mask = weights > 0.001
-        result[mask] = result[mask] / weights[mask]
-        
-        return result
-    
+
     def adaptive_filter_design(self, audio: np.ndarray, sr: int, 
                               freq_range: List[float]) -> Tuple[np.ndarray, np.ndarray]:
         """Design adaptive filters based on audio characteristics."""
@@ -463,29 +368,13 @@ class AdvancedAudioAnalysis:
                 if N < m + 1:
                     return 0.0
                 
-                patterns = [0, 0]
-                
-                # Sample a subset for performance
-                sample_size = min(1000, N - m)
-                indices = np.random.choice(N - m, sample_size, replace=False)
-                
-                for i in indices:
-                    template = data[i:i + m]
-                    matches_m = 0
-                    matches_m_plus_1 = 0
-                    
-                    for j in range(N - m):
-                        if j != i:
-                            dist = np.max(np.abs(template - data[j:j + m]))
-                            if dist < r:
-                                matches_m += 1
-                                if j < N - m and i < N - m:
-                                    dist_plus = np.max(np.abs(data[i:i + m + 1] - data[j:j + m + 1]))
-                                    if dist_plus < r:
-                                        matches_m_plus_1 += 1
-                    
-                    patterns[0] += matches_m
-                    patterns[1] += matches_m_plus_1
+                # Compare a subset of the templates with all of them.
+                indices = np.random.choice(N - m, min(1000, N - m), replace=False)
+                longer = np.lib.stride_tricks.sliding_window_view(data, m + 1)
+                near = cdist(longer[indices, :m], longer[:, :m], 'chebyshev') < r
+                near_longer = cdist(longer[indices], longer, 'chebyshev') < r
+                # Every template matches itself once.
+                patterns = [near.sum() - len(indices), near_longer.sum() - len(indices)]
                 
                 if patterns[0] == 0 or patterns[1] == 0:
                     return 0.0
@@ -539,6 +428,9 @@ class ProcessingConfig:
     noise_level: float = 0.00001  # Level of noise added to high frequencies (reduced 10x)
     skip_low_freq_threshold: int = 200  # Skip filters below this frequency (increased)
     
+    tone_prominence_db: float = 12.0  # How far a tone must stand out to be removed
+    max_attenuation_db: float = 30.0  # Most that a tone or band is turned down
+    
     # Pattern normalization parameters
     timing_stretch_range: float = 0.001  # ±percentage for time stretching (reduced from 2% to 0.5%)
     distribution_noise_level: float = 0.00001  # Noise added for distribution normalization (reduced 10x)
@@ -565,6 +457,8 @@ class ProcessingConfig:
         profiles = {
             'gentle': cls(
                 processing_level='gentle',
+                tone_prominence_db=18.0,
+                max_attenuation_db=20.0,
                 filter_order=2,
                 filter_width_multiplier=0.5,  # Reduced
                 noise_level=0.00001,  # Much reduced
@@ -580,6 +474,8 @@ class ProcessingConfig:
             ),
             'moderate': cls(
                 processing_level='moderate',
+                tone_prominence_db=12.0,
+                max_attenuation_db=30.0,
                 filter_order=2,  # Reduced from 3
                 filter_width_multiplier=0.8,  # Reduced
                 noise_level=0.00005,  # Much reduced
@@ -594,6 +490,8 @@ class ProcessingConfig:
             ),
             'aggressive': cls(
                 processing_level='aggressive',
+                tone_prominence_db=10.0,
+                max_attenuation_db=45.0,
                 filter_order=3,  # Reduced from 4
                 filter_width_multiplier=1.0,  # Reduced
                 noise_level=0.0001,  # Reduced
@@ -608,6 +506,8 @@ class ProcessingConfig:
             ),
             'extreme': cls(
                 processing_level='extreme',
+                tone_prominence_db=8.0,
+                max_attenuation_db=60.0,
                 filter_order=4,  # Reduced from 6
                 filter_width_multiplier=1.5,  # Reduced
                 noise_level=0.0005,  # Reduced
@@ -685,28 +585,11 @@ class AudioFingerprint:
             
             logger.info(f"Analyzing {len(audio_mono)} samples at {sample_rate} Hz")
             
-            # For very large files, downsample for initial analysis
-            if len(audio_mono) > sample_rate * 300:  # > 5 minutes
-                logger.info("Large file detected - using decimated analysis")
-                decimation_factor = max(1, len(audio_mono) // (sample_rate * 120))  # Target ~2 minutes
-                audio_analysis = audio_mono[::decimation_factor]
-                analysis_sr = sample_rate // decimation_factor
-            else:
-                audio_analysis = audio_mono
-                analysis_sr = sample_rate
-            
-            # Enhanced spectral analysis with adaptive parameters
-            nperseg = min(4096, max(512, len(audio_analysis) // 16))  # Adaptive window size
-            noverlap = nperseg // 2
-            
-            freqs, times, spectrogram = signal.spectrogram(
-                audio_analysis, 
-                fs=analysis_sr,
-                window='hann',
-                nperseg=nperseg,
-                noverlap=noverlap,
-                scaling='spectrum'
-            )
+            # Two minutes from the middle are enough for the statistics below.
+            longest = sample_rate * 120
+            start = max(0, (len(audio_mono) - longest) // 2)
+            audio_analysis = audio_mono[start:start + longest]
+            analysis_sr = sample_rate
             
             # Calculate spectral entropy to detect artificial patterns
             entropy = self.analysis.calculate_spectral_entropy(audio_analysis, analysis_sr)
@@ -737,49 +620,25 @@ class AudioFingerprint:
                         'confidence': min(np.sum(low_entropy_mask) / len(entropy) * 5, 1.0)
                     })
             
-            # Look for anomalies in frequency bands commonly used for watermarking
+            # Tones that hold one frequency through the file
+            for tone in WatermarkRemovalFixes.find_persistent_tones(
+                audio_mono, sample_rate, self.config.tone_prominence_db
+            ):
+                detected.append({'type': 'persistent_tone', **tone})
+            
+            # Watched bands that stand out from the spectrum around them. Low
+            # bands are left out: there, standing out is what music does.
             for freq_range in POTENTIAL_WATERMARK_FREQS:
-                # Scale frequency range for analysis sample rate
-                scaled_freq_range = [f * analysis_sr / sample_rate for f in freq_range]
-                if scaled_freq_range[1] > analysis_sr / 2:
-                    continue  # Skip if beyond Nyquist frequency
-                    
-                # Find the indices for our scaled frequency range
-                freq_mask = (freqs >= scaled_freq_range[0]) & (freqs <= scaled_freq_range[1])
-                if not np.any(freq_mask):
+                if freq_range[0] < WatermarkRemovalFixes.MIN_TONE_FREQ:
                     continue
-                    
-                band_energy = np.mean(spectrogram[freq_mask], axis=0)
-                
-                # Calculate statistics
-                mean_energy = np.mean(band_energy)
-                std_energy = np.std(band_energy)
-                
-                # Look for periodic patterns in this band
-                if std_energy > 0:
-                    normalized = (band_energy - mean_energy) / std_energy
-                    autocorr = np.correlate(normalized, normalized, mode='full')
-                    autocorr = autocorr[len(autocorr)//2:]
-                    
-                    # Check for peaks in autocorrelation (suggesting periodicity)
-                    if len(autocorr) > 1:
-                        peaks, _ = signal.find_peaks(autocorr, height=0.5, distance=5)
-                        if len(peaks) >= 3:  # At least 3 regular peaks suggests a pattern
-                            # Scale back to original frequency range
-                            original_freq_range = freq_range
-                            detected.append({
-                                'freq_range': original_freq_range,
-                                'peak_count': len(peaks),
-                                'regularity': np.std(np.diff(peaks)),
-                                'strength': np.max(autocorr[peaks])
-                            })
-                            
-                # Also check for constant energy in bands where human audio would vary
-                if scaled_freq_range[0] > 15000 * analysis_sr / sample_rate and np.std(band_energy) / (mean_energy + 1e-10) < 0.1:
+                excess = WatermarkRemovalFixes.band_excess_db(
+                    audio_analysis, sample_rate, freq_range
+                )
+                if excess > 6.0:
                     detected.append({
-                        'freq_range': freq_range,  # Use original frequency range
-                        'type': 'constant_energy',
-                        'variation': np.std(band_energy) / (mean_energy + 1e-10)
+                        'type': 'raised_band',
+                        'freq_range': freq_range,
+                        'excess_db': excess
                     })
                     
         except Exception as e:
@@ -1188,6 +1047,59 @@ def clean_metadata_comprehensive(filepath: str, output_path: Optional[str] = Non
         return filepath, removed_metadata
 
 
+def _write_audio(path: str, audio: np.ndarray, sr: int, like: Optional[str] = None) -> None:
+    """
+    Write audio shaped (samples,) or (channels, samples).
+    
+    With `like`, keep that file's bit depth. Otherwise WAV files, which the
+    stages use between them, are written as 32-bit float to lose nothing.
+    """
+    extension = os.path.splitext(path)[1].lower()
+    options = {}
+    if extension == '.mp3':
+        # The best variable bit rate
+        options = {'compression_level': 0.0, 'bitrate_mode': 'VARIABLE'}
+    elif like is not None:
+        subtype = sf.info(like).subtype
+        format_name = {'.wav': 'WAV', '.flac': 'FLAC'}.get(extension, 'AIFF')
+        if sf.check_format(format_name, subtype):
+            options = {'subtype': subtype}
+    elif extension == '.wav':
+        options = {'subtype': 'FLOAT'}
+    sf.write(path, audio.T, sr, **options)
+
+
+def _copy_audio(source: str, target: str, audio: np.ndarray, sr: int) -> None:
+    """Copy a file, or write `audio` when the format changes."""
+    if os.path.splitext(source)[1].lower() == os.path.splitext(target)[1].lower():
+        shutil.copy2(source, target)
+    else:
+        _write_audio(target, audio, sr)
+
+
+def _limit(audio: np.ndarray, ceiling: float) -> np.ndarray:
+    """Duck briefly around peaks above the ceiling; leave the rest alone."""
+    peaks = np.abs(audio) if audio.ndim == 1 else np.abs(audio).max(axis=0)
+    if len(peaks) == 0 or peaks.max() <= ceiling:
+        return audio
+    window = 257  # About 6 ms
+    gain = ceiling / np.maximum(peaks, ceiling)
+    # The average of a held minimum is never above the gain that a peak needs.
+    gain = uniform_filter1d(minimum_filter1d(gain, window), window)
+    return np.clip(audio * gain, -ceiling, ceiling)
+
+
+def _match_loudness(audio: np.ndarray, original: np.ndarray) -> np.ndarray:
+    """Give audio the average level of the original, without clipping."""
+    level = np.sqrt(np.mean(np.square(audio, dtype=np.float64)))
+    if level > 0:
+        wanted = np.sqrt(np.mean(np.square(original, dtype=np.float64)))
+        # Turning a silent result up would only raise its noise.
+        audio = audio * min(wanted / level, 4.0)
+    ceiling = max(0.99, min(1.0, float(np.max(np.abs(original)))))
+    return _limit(audio, ceiling)
+
+
 def remove_spectral_watermarks(audio_path: str, output_path: str, 
                               detector: AudioFingerprint) -> Tuple[str, List[Dict[str, Any]]]:
     """
@@ -1220,13 +1132,30 @@ def remove_spectral_watermarks(audio_path: str, output_path: str,
     else:
         y_mono = y
         
-    # Detect watermarks
-    watermarks = detector.detect_spectral_watermarks(y_mono, sr)
+    # Detect watermarks. Findings without a frequency cannot be filtered, so
+    # they are not reported as removed.
+    watermarks = [
+        w for w in detector.detect_spectral_watermarks(y_mono, sr) if w.get('freq_range')
+        and w.get('type') != 'high_freq_anomaly'
+    ]
+    if is_stereo:
+        # A tone in one channel, or out of phase, can vanish in the mono mix.
+        for channel in y:
+            for tone in WatermarkRemovalFixes.find_persistent_tones(
+                channel, sr, detector.config.tone_prominence_db
+            ):
+                low, high = tone['freq_range']
+                known = any(
+                    w.get('type') == 'persistent_tone'
+                    and w['freq_range'][0] < high and low < w['freq_range'][1]
+                    for w in watermarks
+                )
+                if not known:
+                    watermarks.append({'type': 'persistent_tone', **tone})
     detector.log_details.append(f"Found {len(watermarks)} potential watermarks")
     
     if not watermarks:
-        # No watermarks detected, just copy the file
-        shutil.copy2(audio_path, output_path)
+        _copy_audio(audio_path, output_path, y, sr)
         return output_path, []
     
     # Process stereo or mono based on input
@@ -1254,13 +1183,7 @@ def remove_spectral_watermarks(audio_path: str, output_path: str,
         logger.error("Final processed audio is silent, keeping original")
         processed = y
     
-    # Normalize to prevent clipping but preserve dynamics
-    max_val = np.max(np.abs(processed))
-    if max_val > 0.95:
-        processed = processed * (0.95 / max_val)
-    
-    # Save the processed audio
-    sf.write(output_path, processed.T if is_stereo else processed, sr)
+    _write_audio(output_path, processed, sr)
     
     return output_path, watermarks
 
@@ -1274,48 +1197,16 @@ def apply_watermark_removal(audio: np.ndarray, sr: int,
     
     result = audio.copy()
 
-    # Group watermarks by frequency range
-    freq_ranges: List[Tuple[float, float]] = []
-    for watermark in watermarks:
-        freq_range = watermark.get('freq_range')
-        if freq_range and freq_range not in freq_ranges:
-            freq_ranges.append(freq_range)
-
-    # Auto-detect persistent tonal carriers if detectors did not supply
-    # explicit frequency hints. This helps catch simple tonal watermarks
-    # without over-attenuating broadband content.
-    if not freq_ranges:
-        detected = WatermarkRemovalFixes.detect_suspicious_tones(
-            audio, sr, n_fft=config.stft_size
-        )
-        freq_ranges.extend(detected)
-
-    # Use conservative frequency removal
-    if freq_ranges:
-        result = WatermarkRemovalFixes.conservative_frequency_removal(
-            result, sr, freq_ranges, max_attenuation_db=20
-        )
+    freq_ranges = [w['freq_range'] for w in watermarks if w.get('freq_range')]
     
-    # Apply psychoacoustic watermark removal for high-frequency watermarks
-    high_freq_watermarks = [
-        w.get('freq_range', [0, 0])[0]
-        for w in watermarks
-        if w.get('freq_range') and w['freq_range'][0] > 15000
-    ]
-
-    if high_freq_watermarks:
-        result = WatermarkRemovalFixes.psychoacoustic_watermark_removal(
-            result, sr, high_freq_watermarks
-        )
-
-    # Suppress persistent narrowband peaks that resemble tonal watermarks
-    suppressed = WatermarkRemovalFixes.suppress_repeating_watermark_peaks(result, sr)
-    if AudioProcessingFixes.validate_audio_content(
-        suppressed, context="Repeating peak suppression"
-    ):
-        result = suppressed
-    else:
-        logger.warning("Repeating peak suppression failed validation; keeping prior result")
+    # Catch tones that the detectors did not name
+    freq_ranges.extend(WatermarkRemovalFixes.detect_suspicious_tones(
+        audio, sr, n_fft=4096, min_prominence_db=config.tone_prominence_db
+    ))
+    
+    result = WatermarkRemovalFixes.conservative_frequency_removal(
+        result, sr, freq_ranges, max_attenuation_db=config.max_attenuation_db
+    )
 
     # Validate result
     if not AudioProcessingFixes.validate_audio_content(result, context="Watermark removal"):
@@ -1360,21 +1251,20 @@ def normalize_ai_patterns(audio_path: str, output_path: str,
     detector.log_details.append(f"Found {len(all_issues)} statistical anomalies")
     
     if not all_issues:
-        # No anomalies detected, just copy the file
-        shutil.copy2(audio_path, output_path)
+        _copy_audio(audio_path, output_path, y, sr)
         return output_path, []
     
     # Process stereo or mono based on input
     if is_stereo:
         processed = y.copy()  # Start with original audio instead of zeros
         
-        # Process each channel separately with slightly different settings
-        # to create more realistic stereo imaging
+        # The channels share a seed so that they drift together.
+        seed = random.getrandbits(32)
         for i in range(y.shape[0]):
             # Add small phase differences between channels
             phase_var = 0.02 if i == 0 else -0.02
             channel_result = apply_pattern_normalization(
-                y[i], sr, patterns, timing_issues, detector.config, phase_var=phase_var
+                y[i], sr, patterns, timing_issues, detector.config, phase_var=phase_var, seed=seed
             )
             # Validate before assignment
             if validate_audio_content(channel_result):
@@ -1389,8 +1279,7 @@ def normalize_ai_patterns(audio_path: str, output_path: str,
             logger.warning("Pattern normalization failed, keeping original")
             processed = y
     
-    # Save the processed audio
-    sf.write(output_path, processed.T if is_stereo else processed, sr)
+    _write_audio(output_path, processed, sr)
     
     return output_path, all_issues
 
@@ -1399,64 +1288,30 @@ def apply_pattern_normalization(audio: np.ndarray, sr: int,
                                patterns: List[Dict[str, Any]], 
                                timing_issues: List[Dict[str, Any]],
                                config: ProcessingConfig,
-                               phase_var: float = 0) -> np.ndarray:
+                               phase_var: float = 0,
+                               seed: Optional[int] = None) -> np.ndarray:
     """Apply corrections to normalize detected AI patterns."""
     if not config.enable_pattern_normalization:
         return audio
         
     result = audio.copy()
+    rng = np.random.default_rng(seed)
     
     # 1. Address timing issues
     has_timing_issues = any(issue['type'] in ['mechanical_timing', 'quantized_timing'] 
                            for issue in timing_issues)
     
     if has_timing_issues:
-        # Apply subtle time-domain variations
-        # This stretches and compresses small segments randomly
-        segment_len = sr // 10  # ~100ms segments
-        hop_len = int(segment_len * config.segment_overlap_ratio)
-        
-        # Break into segments
-        segments = []
-        for i in range(0, len(result) - segment_len, hop_len):
-            segments.append(result[i:i+segment_len])
-        
-        # Apply random time stretching to each segment
-        processed_segments = []
-        for segment in segments:
-            # Random stretch factor based on config
-            stretch_range = config.timing_stretch_range
-            stretch_factor = (1.0 - stretch_range) + (2 * stretch_range * random.random())
-            stretched = librosa.effects.time_stretch(segment, rate=stretch_factor)
-            
-            # Ensure consistent length
-            if len(stretched) > segment_len:
-                stretched = stretched[:segment_len]
-            elif len(stretched) < segment_len:
-                stretched = np.pad(stretched, (0, segment_len - len(stretched)))
-                
-            processed_segments.append(stretched)
-        
-        # Reconstruct with overlap-add
-        reconstructed = np.zeros(len(result))
-        for i, segment in enumerate(processed_segments):
-            pos = i * hop_len
-            # Apply triangular window for smooth crossfading
-            window = np.bartlett(len(segment))
-            end_pos = min(pos + len(segment), len(reconstructed))
-            segment_len = end_pos - pos
-            if segment_len > 0:
-                reconstructed[pos:end_pos] += segment[:segment_len] * window[:segment_len]
-        
-        # Use the reconstructed result
-        result = reconstructed
+        result = AudioQualityEnhancer.smooth_time_warp(
+            result, sr, config.timing_stretch_range, rng
+        )
     
     # 2. Handle distribution anomalies
     has_distribution_issues = any(p['type'] == 'perfect_distribution' for p in patterns)
     
     if has_distribution_issues:
         # Add shaped noise to create more natural distribution
-        noise = np.random.randn(len(result)) * config.distribution_noise_level
+        noise = rng.normal(size=len(result)) * config.distribution_noise_level
         
         # Vary the noise level based on signal amplitude
         # (more noise where signal is louder - masked by the signal)
@@ -1498,7 +1353,7 @@ def apply_pattern_normalization(audio: np.ndarray, sr: int,
                                   max(5, min(101, len(result) // 500) // 2 * 2 + 1), 2)
     
     # Create subtle volume variations
-    variations = np.sin(np.linspace(0, 20 * np.pi, len(result)) + random.random() * 10) * config.micro_dynamics_amount
+    variations = np.sin(np.linspace(0, 20 * np.pi, len(result)) + rng.random() * 10) * config.micro_dynamics_amount
     dynamics_adjustment = smoothed * variations
     
     # Apply the adjustment
@@ -1590,10 +1445,12 @@ def process_audio(input_path: str, output_path: Optional[str] = None,
         stats.metadata_removed = removed_metadata
         stats.add_timing("metadata_cleaning", time.time() - stage_start)
         
+        # The stages pass 32-bit float WAV files along, so an MP3 is only
+        # encoded once, at the end.
         # Stage 2: Remove spectral watermarks
         logger.info("Stage 2: Detecting and removing spectral watermarks...")
         stage_start = time.time()
-        temp_watermark = os.path.join(temp_dir, f"stage2_watermark{file_ext}")
+        temp_watermark = os.path.join(temp_dir, "stage2_watermark.wav")
         result_path, watermarks = remove_spectral_watermarks(
             result_path, temp_watermark, detector
         )
@@ -1603,7 +1460,7 @@ def process_audio(input_path: str, output_path: Optional[str] = None,
         # Stage 3: Normalize statistical patterns
         logger.info("Stage 3: Normalizing statistical patterns...")
         stage_start = time.time()
-        temp_patterns = os.path.join(temp_dir, f"stage3_patterns{file_ext}")
+        temp_patterns = os.path.join(temp_dir, "stage3_patterns.wav")
         result_path, patterns = normalize_ai_patterns(
             result_path, temp_patterns, detector
         )
@@ -1618,88 +1475,26 @@ def process_audio(input_path: str, output_path: Optional[str] = None,
         try:
             y, sr = librosa.load(result_path, sr=None, mono=False)
             
-            # Create processor for chunked processing
-            processor = AudioProcessor(config)
-            
             is_stereo = len(y.shape) > 1
-            audio_length = y.shape[1] if is_stereo else len(y)
-            
-            # Memory optimization and chunked processing for large files
-            if audio_length > sr * 60:  # >1 minute
-                logger.info(f"Large file detected ({audio_length/sr:.1f}s) - using chunked processing")
-                
-                if is_stereo:
-                    processed = y.copy()  # Start with original audio instead of zeros
-                    for i in range(y.shape[0]):
-                        channel_result = processor.process_large_audio_chunked(
-                            y[i], sr, add_timing_variations, config
-                        )
-                        # Validate before assignment
-                        if validate_audio_content(channel_result):
-                            processed[i] = channel_result
-                        else:
-                            logger.warning(f"Channel {i} timing variation failed, keeping original")
-                            processed[i] = y[i]
-                else:
-                    processed = processor.process_large_audio_chunked(
-                        y, sr, add_timing_variations, config
-                    )
-                    # Validate result
-                    if not validate_audio_content(processed):
-                        logger.warning("Timing variation processing failed, keeping original")
-                        processed = y
+            seed = random.getrandbits(32)  # Shared, so that channels drift together
+            if is_stereo:
+                processed = np.stack([
+                    add_timing_variations(channel, sr, config, seed) for channel in y
+                ])
             else:
-                # Standard processing for smaller files
-                if is_stereo:
-                    processed = y.copy()  # Start with original audio instead of zeros
-                    for i in range(y.shape[0]):
-                        channel_result = add_timing_variations(y[i], sr, config)
-                        # Validate before assignment
-                        if validate_audio_content(channel_result):
-                            processed[i] = channel_result
-                        else:
-                            logger.warning(f"Channel {i} timing variation failed, keeping original")
-                            processed[i] = y[i]
-                else:
-                    processed = add_timing_variations(y, sr, config)
-                    # Validate result
-                    if not validate_audio_content(processed):
-                        logger.warning("Timing variation failed, keeping original")
-                        processed = y
-                
-            # Validate that processing didn't destroy content (e.g., accidental silence)
-            try:
-                processed_rms = np.sqrt(np.mean(processed**2))
-                if original_audio is not None:
-                    original_rms = np.sqrt(np.mean(original_audio**2))
-                    rms_ratio = processed_rms / (original_rms + 1e-12)
-                    if rms_ratio < 0.05:
-                        logger.warning(
-                            f"Processed audio RMS too low ({rms_ratio:.3f}); blending with original to prevent silence"
-                        )
-                        # Match channel layout before blending
-                        if is_stereo and len(original_audio.shape) == 1:
-                            original_audio = np.tile(original_audio, (2, 1))
-                        if not is_stereo and len(original_audio.shape) > 1:
-                            original_audio = np.mean(original_audio, axis=0)
-                        processed = 0.2 * processed + 0.8 * original_audio
-                        processed_rms = np.sqrt(np.mean(processed**2))
-                        logger.info(f"RMS after safety blend: {processed_rms:.6f}")
-                elif processed_rms < 1e-6:
-                    logger.warning("Processed audio nearly silent and no original available; increasing gain")
-                    processed = processed * 10.0
-            except Exception as validation_error:
-                logger.warning(f"Safety validation failed: {validation_error}")
-
-            # Save to final output location
-            sf.write(output_path, processed.T if is_stereo else processed, sr)
+                processed = add_timing_variations(y, sr, config, seed)
+            
+            if original_audio is not None:
+                processed = _match_loudness(processed, original_audio)
+            _write_audio(output_path, processed, sr, like=input_path)
             stats.timing_adjustments = 1
             stats.add_timing("timing_variations", time.time() - stage_start)
             
         except Exception as e:
             logger.error(f"Error in final timing adjustments: {e}")
             # If final processing fails, use previous stage result
-            shutil.copy2(result_path, output_path)
+            y, sr = librosa.load(result_path, sr=None, mono=False)
+            _write_audio(output_path, y, sr, like=input_path)
             stats.add_timing("timing_variations", time.time() - stage_start)
         
         # Increment files processed count
@@ -1743,14 +1538,16 @@ def process_audio(input_path: str, output_path: Optional[str] = None,
             logger.warning(f"Failed to clean up temporary directory: {cleanup_error}")
 
 
-def add_timing_variations(audio: np.ndarray, sr: int, config: ProcessingConfig) -> np.ndarray:
+def add_timing_variations(audio: np.ndarray, sr: int, config: ProcessingConfig,
+                          seed: Optional[int] = None) -> np.ndarray:
     """Add subtle timing variations to make AI-generated audio sound more natural."""
     if not config.enable_timing_variations:
         return audio
     
     # Use quality enhancer for natural variations
     result = AudioQualityEnhancer.add_natural_variations(
-        audio, sr, variation_amount=config.timing_variation_range
+        audio, sr, variation_amount=config.timing_variation_range,
+        rng=np.random.default_rng(seed)
     )
     
     # Add harmonic enhancement for more natural sound

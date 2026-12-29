@@ -135,9 +135,12 @@ pub fn locate_dir() -> Option<PathBuf> {
 }
 
 fn has_packages(python: &Path) -> bool {
-    let check = "import importlib.util as u, sys; \
-                 sys.exit(any(u.find_spec(m) is None for m in \
-                 ('numpy', 'scipy', 'librosa', 'soundfile', 'mutagen')))";
+    // MP3 quality settings came with soundfile 0.13.
+    let check = "import importlib.util as u, importlib.metadata as m, sys; \
+                 names = ('numpy', 'scipy', 'librosa', 'soundfile', 'mutagen'); \
+                 missing = any(u.find_spec(n) is None for n in names); \
+                 sys.exit(missing or \
+                 tuple(map(int, m.version('soundfile').split('.')[:2])) < (0, 13))";
     command(python)
         .args(["-c", check])
         .stdin(Stdio::null())

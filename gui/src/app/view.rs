@@ -519,10 +519,10 @@ impl App {
                 theme::section(ui, "Result");
                 stat(
                     ui,
-                    "Suspected watermarks",
+                    "Suspicious tones",
                     &outcome.watermarks.to_string(),
-                    "What the engine's detectors flagged and filtered. They look for patterns \
-                     that ordinary music can also contain.",
+                    "Steady tones and raised bands that the engine found and turned down to the \
+                     level around them. Watermarks spread through the music do not show up here.",
                 );
                 stat(
                     ui,
@@ -531,6 +531,8 @@ impl App {
                     "Statistical patterns the engine flagged and adjusted",
                 );
                 if let Some(change) = level_change {
+                    // Avoids "-0.0".
+                    let change = (change * 10.0).round() / 10.0 + 0.0;
                     stat(
                         ui,
                         "Loudness change",
@@ -538,7 +540,7 @@ impl App {
                         "Average level of the cleaned file compared with the original",
                     );
                 }
-                stat(ui, "Time taken", &format!("{:.0} s", outcome.seconds), "");
+                stat(ui, "Time taken", &format!("{:.1} s", outcome.seconds), "");
                 ui.add_space(4.0);
                 let button = egui::Button::new(format!("{}  Show in folder", icon::FOLDER_OPEN));
                 if ui.add_sized([ui.available_width(), 34.0], button).clicked() {
@@ -760,11 +762,7 @@ fn stat(ui: &mut Ui, label: &str, value: &str, about: &str) {
 
 fn tag_list(ui: &mut Ui, tags: &Tags) {
     let p = palette(ui);
-    // The engine lists MP3 tags twice, by frame and by name.
-    let shown = tags
-        .iter()
-        .flat_map(|(kind, values)| values.iter().map(move |v| (kind.ends_with("easyid3"), v)));
-    for (_, tag) in shown {
+    for tag in tags.values().flatten() {
         let tag: String = tag.chars().filter(|c| !c.is_control()).take(300).collect();
         let (name, value) = tag.split_once(": ").unwrap_or(("", &tag));
         let value = value.trim_start_matches("['").trim_end_matches("']");
